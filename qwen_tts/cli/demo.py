@@ -23,7 +23,12 @@ import tempfile
 from dataclasses import asdict
 from typing import Any, Dict, List, Optional, Tuple
 
-import gradio as gr
+try:
+    import gradio as gr
+except ModuleNotFoundError as exc:
+    if exc.name != "gradio":
+        raise
+    raise SystemExit('The web demo requires Gradio. Install it with: pip install "qwen-tts[demo]"') from None
 import numpy as np
 import torch
 

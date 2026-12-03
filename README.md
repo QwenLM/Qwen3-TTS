@@ -376,9 +376,10 @@ For more tokenizer examples (including different input formats and batch usage),
 
 ### Launch Local Web UI Demo
 
-To launch the Qwen3-TTS web ui demo, simply install the `qwen-tts` package and run `qwen-tts-demo`. Use the command below for help:
+Install the optional demo dependencies before launching the Qwen3-TTS web UI.
 
 ```bash
+pip install -U "qwen-tts[demo]"
 qwen-tts-demo --help
 ```
 

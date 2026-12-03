@@ -22,7 +22,6 @@ authors = [{ name = "Alibaba Qwen Team" }]
 dependencies = [
   "transformers==4.57.3",
   "accelerate==1.12.0",
-  "gradio",
   "librosa",
   "torchaudio",
   "soundfile",
@@ -30,6 +29,9 @@ dependencies = [
   "onnxruntime",
   "einops",
 ]
+
+[project.optional-dependencies]
+demo = ["gradio"]
 
 [project.urls]
 Homepage = "https://github.com/Qwen/Qwen3-TTS"
