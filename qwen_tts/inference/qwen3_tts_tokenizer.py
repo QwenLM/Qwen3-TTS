@@ -186,9 +186,12 @@ class Qwen3TTSTokenizer:
         if len(audios) == 0:
             return []
 
-        if isinstance(audios[0], str):
+        if all(isinstance(a, str) for a in audios):
             # wav path list or base64 list
             return [self.load_audio(x, target_sr=target_sr) for x in audios]  # type: ignore[arg-type]
+
+        if not all(isinstance(a, np.ndarray) for a in audios):
+            raise TypeError("Mixed input types are not supported. Use all paths/base64 or all numpy arrays.")
 
         # numpy list
         if sr is None:
@@ -196,8 +199,6 @@ class Qwen3TTSTokenizer:
 
         out: List[np.ndarray] = []
         for a in audios:  # type: ignore[assignment]
-            if not isinstance(a, np.ndarray):
-                raise TypeError("Mixed input types are not supported. Use all paths/base64 or all numpy arrays.")
             if a.ndim > 1:
                 a = np.mean(a, axis=-1)
             if int(sr) != target_sr:
