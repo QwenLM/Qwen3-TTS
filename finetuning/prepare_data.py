@@ -27,6 +27,11 @@ def main():
     parser.add_argument("--tokenizer_model_path", type=str, default="Qwen/Qwen3-TTS-Tokenizer-12Hz")
     parser.add_argument("--input_jsonl", type=str, required=True)
     parser.add_argument("--output_jsonl", type=str, required=True)
+    parser.add_argument(
+        "--encode_ref_audio",
+        action="store_true",
+        help="Also encode 'ref_audio' into 'ref_audio_codes' (automatically enabled for rows containing 'ref_text').",
+    )
     args = parser.parse_args()
 
     tokenizer_12hz = Qwen3TTSTokenizer.from_pretrained(
@@ -34,8 +39,8 @@ def main():
         device_map=args.device,
     )
 
-    total_lines = open(args.input_jsonl).readlines()
-    total_lines = [json.loads(line.strip()) for line in total_lines]
+    with open(args.input_jsonl, "r", encoding="utf-8") as f:
+        total_lines = [json.loads(line.strip()) for line in f if line.strip()]
 
     final_lines = []
     batch_lines = []
@@ -61,9 +66,24 @@ def main():
         batch_lines.clear()
         batch_audios.clear()
 
+    ref_code_cache = {}
+    for line in final_lines:
+        needs_ref_codes = args.encode_ref_audio or bool(line.get("ref_text"))
+        if needs_ref_codes and line.get("ref_audio") is not None and line.get("ref_audio_codes") is None:
+            ref_audio = line["ref_audio"]
+            cache_key = ref_audio if isinstance(ref_audio, str) else None
+            if cache_key is not None and cache_key in ref_code_cache:
+                line["ref_audio_codes"] = ref_code_cache[cache_key]
+            else:
+                ref_enc = tokenizer_12hz.encode(ref_audio)
+                ref_codes = ref_enc.audio_codes[0].cpu().tolist()
+                if cache_key is not None:
+                    ref_code_cache[cache_key] = ref_codes
+                line["ref_audio_codes"] = ref_codes
+
     final_lines = [json.dumps(line, ensure_ascii=False) for line in final_lines]
 
-    with open(args.output_jsonl, 'w') as f:
+    with open(args.output_jsonl, 'w', encoding="utf-8") as f:
         for line in final_lines:
             f.writelines(line + '\n')
 
