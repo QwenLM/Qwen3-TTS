@@ -62,6 +62,12 @@ Checkpoints will be written to:
 - `output/checkpoint-epoch-2`
 - ...
 
+Optional `sft_12hz.py` flags:
+- `--language <name>`: condition fine-tuning on an explicit language (e.g., `English`, `Chinese`, `Portuguese`, `German`, or `Auto`), matching explicit `language=` inference prefill headers (falls back to per-sample `"language"` in JSONL or `"Auto"`).
+- `--keep_base_icl`: keep `tts_model_type="base"` and `speaker_encoder` weights in saved checkpoints so `generate_voice_clone()` and checkpoint resuming remain supported.
+- `--icl_mode`: align fine-tuning prefill with Base model ICL voice-cloning prompts (`ref_text` + `ref_audio` / `ref_audio_codes`; implies `--keep_base_icl`). Note: pass `non_streaming_mode=True` in `generate_voice_clone()` to match the non-streaming SFT prefill layout.
+- `--attn_implementation <backend>`: attention backend (`flash_attention_2` by default; `sdpa` or `eager` when FlashAttention-2 is unavailable).
+
 
 ### 4) Quick inference test
 
