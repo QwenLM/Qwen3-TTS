@@ -90,6 +90,13 @@ def train():
                 input_codec_embedding = model.talker.model.codec_embedding(input_codec_ids) * codec_embedding_mask
                 input_codec_embedding[:, 6, :] = speaker_embedding
 
+                # The 0.6B talker has hidden_size 1024 but text_hidden_size 2048:
+                # the official forward projects text embeddings through
+                # talker.text_projection (ResizeMLP) before summing them with the
+                # codec embeddings. Without the projection the sum only works on
+                # the 1.7B (both dims 2048) — on 0.6B it raises a shape error.
+                if getattr(model.talker, "text_projection", None) is not None:
+                    input_text_embedding = model.talker.text_projection(input_text_embedding)
                 input_embeddings = input_text_embedding + input_codec_embedding
 
                 for i in range(1, 16):
@@ -125,6 +132,11 @@ def train():
 
         if accelerator.is_main_process:
             output_dir = os.path.join(args.output_model_path, f"checkpoint-epoch-{epoch}")
+            # MODEL_PATH may be a hub repo id, which shutil.copytree cannot
+            # handle — resolve it to a local snapshot first
+            if not os.path.isdir(MODEL_PATH):
+                from huggingface_hub import snapshot_download
+                MODEL_PATH = snapshot_download(MODEL_PATH)
             shutil.copytree(MODEL_PATH, output_dir, dirs_exist_ok=True)
 
             input_config_file = os.path.join(MODEL_PATH, "config.json")

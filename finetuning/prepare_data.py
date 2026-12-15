@@ -27,7 +27,10 @@ def main():
     parser.add_argument("--tokenizer_model_path", type=str, default="Qwen/Qwen3-TTS-Tokenizer-12Hz")
     parser.add_argument("--input_jsonl", type=str, required=True)
     parser.add_argument("--output_jsonl", type=str, required=True)
+    parser.add_argument("--batch_infer_num", type=int, default=BATCH_INFER_NUM,
+                        help="tokenizer encode batch; 32 OOMs on 12 GB GPUs (RTX 4070 Ti)")
     args = parser.parse_args()
+    batch_infer_num = args.batch_infer_num
 
     tokenizer_12hz = Qwen3TTSTokenizer.from_pretrained(
         args.tokenizer_model_path,
@@ -45,7 +48,7 @@ def main():
         batch_lines.append(line)
         batch_audios.append(line['audio'])
 
-        if len(batch_lines) >= BATCH_INFER_NUM:
+        if len(batch_lines) >= batch_infer_num:
             enc_res = tokenizer_12hz.encode(batch_audios)
             for code, line in zip(enc_res.audio_codes, batch_lines):
                 line['audio_codes'] = code.cpu().tolist()
