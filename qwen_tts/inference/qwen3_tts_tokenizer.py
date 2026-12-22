@@ -32,6 +32,7 @@ from ..core import (
     Qwen3TTSTokenizerV2Config,
     Qwen3TTSTokenizerV2Model,
 )
+from ._audio import is_probably_base64
 
 AudioInput = Union[
     str,  # wav path, or base64 string
@@ -98,14 +99,6 @@ class Qwen3TTSTokenizer:
 
         return inst
 
-    def _is_probably_base64(self, s: str) -> bool:
-        if s.startswith("data:audio"):
-            return True
-        # Heuristic: no filesystem path separators and long enough.
-        if ("/" not in s and "\\" not in s) and len(s) > 256:
-            return True
-        return False
-    
     def _is_url(self, s: str) -> bool:
         try:
             u = urlparse(s)
@@ -142,7 +135,7 @@ class Qwen3TTSTokenizer:
                 audio_bytes = resp.read()
             with io.BytesIO(audio_bytes) as f:
                 audio, sr = sf.read(f, dtype="float32", always_2d=False)
-        elif self._is_probably_base64(x):
+        elif is_probably_base64(x):
             wav_bytes = self._decode_base64_to_wav_bytes(x)
             with io.BytesIO(wav_bytes) as f:
                 audio, sr = sf.read(f, dtype="float32", always_2d=False)
