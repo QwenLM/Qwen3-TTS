@@ -421,19 +421,19 @@ class Qwen3TTSModel:
 
         normalized = self._normalize_audio_inputs(ref_audio_list)
 
-        ref_wavs_for_code: List[np.ndarray] = []
-        ref_sr_for_code: List[int] = []
-        for wav, sr in normalized:
-            ref_wavs_for_code.append(wav)
-            ref_sr_for_code.append(sr)
-
-        if len(set(ref_sr_for_code)) == 1:
-            enc = self.model.speech_tokenizer.encode(ref_wavs_for_code, sr=ref_sr_for_code[0])
-            ref_codes = enc.audio_codes
+        ref_codes: List[Optional[torch.Tensor]]
+        if all(xvec_list):
+            ref_codes = [None] * len(normalized)
+        elif len({sr for _, sr in normalized}) == 1:
+            # Keep the original batch padding for ICL. Removing a longer
+            # embedding-only reference can change the final codec frame.
+            wavs = [wav for wav, _ in normalized]
+            ref_codes = self.model.speech_tokenizer.encode(wavs, sr=normalized[0][1]).audio_codes
         else:
-            ref_codes = []
-            for wav, sr in normalized:
-                ref_codes.append(self.model.speech_tokenizer.encode(wav, sr=sr).audio_codes[0])
+            ref_codes = [
+                None if xvec_only else self.model.speech_tokenizer.encode(wav, sr=sr).audio_codes[0]
+                for (wav, sr), xvec_only in zip(normalized, xvec_list)
+            ]
 
         items: List[VoiceClonePromptItem] = []
         for (wav, sr), code, rtext, xvec_only in zip(normalized, ref_codes, ref_text_list, xvec_list):
