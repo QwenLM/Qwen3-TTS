@@ -27,6 +27,7 @@ import torch
 from transformers import AutoConfig, AutoModel, AutoProcessor
 
 from ..core.models import Qwen3TTSConfig, Qwen3TTSForConditionalGeneration, Qwen3TTSProcessor
+from ._audio import is_probably_base64
 
 AudioLike = Union[
     str,                     # wav path, URL, base64
@@ -185,13 +186,6 @@ class Qwen3TTSModel:
         if bad:
             raise ValueError(f"Unsupported speakers: {bad}. Supported: {sorted(supported)}")
 
-    def _is_probably_base64(self, s: str) -> bool:
-        if s.startswith("data:audio"):
-            return True
-        if ("/" not in s and "\\" not in s) and len(s) > 256:
-            return True
-        return False
-
     def _is_url(self, s: str) -> bool:
         try:
             u = urlparse(s)
@@ -210,7 +204,7 @@ class Qwen3TTSModel:
                 audio_bytes = resp.read()
             with io.BytesIO(audio_bytes) as f:
                 audio, sr = sf.read(f, dtype="float32", always_2d=False)
-        elif self._is_probably_base64(x):
+        elif is_probably_base64(x):
             wav_bytes = self._decode_base64_to_wav_bytes(x)
             with io.BytesIO(wav_bytes) as f:
                 audio, sr = sf.read(f, dtype="float32", always_2d=False)
