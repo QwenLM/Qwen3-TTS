@@ -415,6 +415,10 @@ class Qwen3TTSModel:
                 f"Batch size mismatch: ref_audio={len(ref_audio_list)}, ref_text={len(ref_text_list)}, x_vector_only_mode={len(xvec_list)}"
             )
 
+        for i, (rtext, xvec_only) in enumerate(zip(ref_text_list, xvec_list)):
+            if not xvec_only and (rtext is None or rtext == ""):
+                raise ValueError(f"ref_text is required when x_vector_only_mode=False (ICL mode). Bad index={i}")
+
         normalized = self._normalize_audio_inputs(ref_audio_list)
 
         ref_wavs_for_code: List[np.ndarray] = []
@@ -432,11 +436,7 @@ class Qwen3TTSModel:
                 ref_codes.append(self.model.speech_tokenizer.encode(wav, sr=sr).audio_codes[0])
 
         items: List[VoiceClonePromptItem] = []
-        for i, ((wav, sr), code, rtext, xvec_only) in enumerate(zip(normalized, ref_codes, ref_text_list, xvec_list)):
-            if not xvec_only:
-                if rtext is None or rtext == "":
-                    raise ValueError(f"ref_text is required when x_vector_only_mode=False (ICL mode). Bad index={i}")
-
+        for (wav, sr), code, rtext, xvec_only in zip(normalized, ref_codes, ref_text_list, xvec_list):
             wav_resample = wav
             if sr != self.model.speaker_encoder_sample_rate:
                 wav_resample = librosa.resample(y=wav_resample.astype(np.float32), 
