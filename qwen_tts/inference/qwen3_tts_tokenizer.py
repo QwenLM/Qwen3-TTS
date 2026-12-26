@@ -313,14 +313,11 @@ class Qwen3TTSTokenizer:
             raise TypeError("`encoded` must be an encode output, a dict, or a list of dicts.")
 
         # Ensure list form for per-sample tensors
-        if isinstance(audio_codes_list, torch.Tensor):
-            # Could be a single sample tensor or an already padded batch tensor.
-            t = audio_codes_list
-            if t.dim() == 1:
-                # 25Hz single sample: (C,) -> (1, C)
-                t = t.unsqueeze(0)
-            elif t.dim() == 2:
-                # 12Hz single sample: (C, Q) -> (1, C, Q)
+        if isinstance(audio_codes_list, (torch.Tensor, np.ndarray)):
+            # A single sample is (C,) at 25Hz and (C, Q) at 12Hz.
+            t = _to_tensor(audio_codes_list, dtype=torch.long)
+            sample_ndim = 1 if model_type == "qwen3_tts_tokenizer_25hz" else 2
+            if t.dim() == sample_ndim:
                 t = t.unsqueeze(0)
             audio_codes_padded = t.to(self.device)
         else:
@@ -333,8 +330,8 @@ class Qwen3TTSTokenizer:
                 if xvectors_list is None or ref_mels_list is None:
                     raise ValueError("25Hz decode requires `xvectors` and `ref_mels`.")
 
-                if isinstance(xvectors_list, torch.Tensor):
-                    xvectors_batch = xvectors_list
+                if isinstance(xvectors_list, (torch.Tensor, np.ndarray)):
+                    xvectors_batch = _to_tensor(xvectors_list, dtype=torch.float32)
                     if xvectors_batch.dim() == 1:  # (D,) -> (1, D)
                         xvectors_batch = xvectors_batch.unsqueeze(0)
                     xvectors_batch = xvectors_batch.to(self.device).to(self.model.dtype)
@@ -342,8 +339,8 @@ class Qwen3TTSTokenizer:
                     xvectors_list = [_to_tensor(x, dtype=torch.float32) for x in xvectors_list]
                     xvectors_batch = torch.stack(xvectors_list, dim=0).to(self.device).to(self.model.dtype)
 
-                if isinstance(ref_mels_list, torch.Tensor):
-                    ref_mels_padded = ref_mels_list
+                if isinstance(ref_mels_list, (torch.Tensor, np.ndarray)):
+                    ref_mels_padded = _to_tensor(ref_mels_list, dtype=torch.float32)
                     if ref_mels_padded.dim() == 2:  # (T, M) -> (1, T, M)
                         ref_mels_padded = ref_mels_padded.unsqueeze(0)
                     ref_mels_padded = ref_mels_padded.to(self.device).to(self.model.dtype)
