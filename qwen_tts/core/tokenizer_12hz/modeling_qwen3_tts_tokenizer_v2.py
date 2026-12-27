@@ -970,7 +970,8 @@ class Qwen3TTSTokenizerV2Model(Qwen3TTSTokenizerV2PreTrainedModel):
         Args:
             input_values (`torch.Tensor` of shape `(batch_size, sequence_length)`):
                 Float values of the input audio waveform.
-            padding_mask (`torch.Tensor` of shape `(batch_size, sequence_length)`):
+            padding_mask (`torch.Tensor` of shape `(batch_size, sequence_length)`, *optional*):
+                If omitted, each waveform is used at full length.
                 Indicates which inputs are to be ignored due to padding, where elements are either 1 for *not masked* or 0
                 for *masked*.
             return_dict (`bool`, *optional*):
@@ -981,7 +982,14 @@ class Qwen3TTSTokenizerV2Model(Qwen3TTSTokenizerV2PreTrainedModel):
         encoded_frames = self.encoder.encode(input_values=input_values.unsqueeze(1),
                                              return_dict=True)
         audio_codes = encoded_frames.audio_codes[:, :self.encoder_valid_num_quantizers]
-        audio_codes = [code[..., :-(-mask.sum() // self.encode_downsample_rate)].transpose(0, 1) for code, mask in zip(audio_codes, padding_mask)]
+        if padding_mask is None:
+            lengths = [input_values.shape[-1]] * input_values.shape[0]
+        else:
+            lengths = padding_mask.sum(dim=-1)
+        audio_codes = [
+            code[..., :-(-length // self.encode_downsample_rate)].transpose(0, 1)
+            for code, length in zip(audio_codes, lengths)
+        ]
 
         if not return_dict:
             return (
