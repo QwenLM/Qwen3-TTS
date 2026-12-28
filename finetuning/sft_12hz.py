@@ -52,8 +52,8 @@ def train():
     )
     config = AutoConfig.from_pretrained(MODEL_PATH)
 
-    train_data = open(args.train_jsonl).readlines()
-    train_data = [json.loads(line) for line in train_data]
+    with open(args.train_jsonl, encoding="utf-8") as train_file:
+        train_data = [json.loads(line) for line in train_file]
     dataset = TTSDataset(train_data, qwen3tts.processor, config)
     train_dataloader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True, collate_fn=dataset.collate_fn)
 

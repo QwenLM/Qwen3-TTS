@@ -16,6 +16,9 @@
 
 import argparse
 import json
+import tempfile
+from itertools import islice
+from pathlib import Path
 
 from qwen_tts import Qwen3TTSTokenizer
 
@@ -34,38 +37,20 @@ def main():
         device_map=args.device,
     )
 
-    total_lines = open(args.input_jsonl).readlines()
-    total_lines = [json.loads(line.strip()) for line in total_lines]
-
-    final_lines = []
-    batch_lines = []
-    batch_audios = []
-    for line in total_lines:
-
-        batch_lines.append(line)
-        batch_audios.append(line['audio'])
-
-        if len(batch_lines) >= BATCH_INFER_NUM:
-            enc_res = tokenizer_12hz.encode(batch_audios)
-            for code, line in zip(enc_res.audio_codes, batch_lines):
-                line['audio_codes'] = code.cpu().tolist()
-                final_lines.append(line)
-            batch_lines.clear()
-            batch_audios.clear()
-
-    if len(batch_audios) > 0:
-        enc_res = tokenizer_12hz.encode(batch_audios)
-        for code, line in zip(enc_res.audio_codes, batch_lines):
-            line['audio_codes'] = code.cpu().tolist()
-            final_lines.append(line)
-        batch_lines.clear()
-        batch_audios.clear()
-
-    final_lines = [json.dumps(line, ensure_ascii=False) for line in final_lines]
-
-    with open(args.output_jsonl, 'w') as f:
-        for line in final_lines:
-            f.writelines(line + '\n')
+    output = Path(args.output_jsonl)
+    # Stage one batch at a time. Publish after the last batch succeeds.
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        staged = Path(tmp) / "encoded.jsonl"
+        with open(args.input_jsonl, encoding="utf-8") as source, staged.open("w", encoding="utf-8") as dest:
+            rows = (json.loads(line) for line in source)
+            while batch := list(islice(rows, BATCH_INFER_NUM)):
+                encoded = tokenizer_12hz.encode([row["audio"] for row in batch])
+                if len(encoded.audio_codes) != len(batch):
+                    raise ValueError("Expected one sequence of audio codes per input row")
+                for row, code in zip(batch, encoded.audio_codes):
+                    row["audio_codes"] = code.cpu().tolist()
+                    dest.write(json.dumps(row, ensure_ascii=False) + "\n")
+        staged.replace(output)
 
 if __name__ == "__main__":
     main()
