@@ -17,7 +17,7 @@ import base64
 import io
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 from urllib.parse import urlparse
 
 import librosa
@@ -27,6 +27,7 @@ import torch
 from transformers import AutoConfig, AutoModel, AutoProcessor
 
 from ..core.models import Qwen3TTSConfig, Qwen3TTSForConditionalGeneration, Qwen3TTSProcessor
+from .streaming import AudioChunk, StreamingCodecDecoder, _stream_audio
 
 AudioLike = Union[
     str,                     # wav path, URL, base64
@@ -838,6 +839,248 @@ class Qwen3TTSModel:
         wavs, fs = self.model.speech_tokenizer.decode([{"audio_codes": c} for c in talker_codes_list])
         return wavs, fs
 
+    def _validate_stream_model_type(self, expected_model_type: str, method_name: str) -> None:
+        if self.model.tts_model_type != expected_model_type:
+            raise ValueError(
+                f"model with \ntokenizer_type: {self.model.tokenizer_type}\n"
+                f"tts_model_size: {self.model.tts_model_size}\n"
+                f"tts_model_type: {self.model.tts_model_type}\n"
+                f"does not support {method_name}, Please check Model Card or Readme for more details."
+            )
+
+    def _validate_stream_single_inputs(self, method_name: str, **named_values: Any) -> None:
+        for name, value in named_values.items():
+            if isinstance(value, list):
+                raise ValueError(
+                    f"{method_name} only supports batch size 1; `{name}` must not be a list."
+                )
+
+    def _validate_stream_chunk_frames(self, chunk_frames: int, first_chunk_frames: Optional[int]) -> None:
+        if chunk_frames < 1:
+            raise ValueError(f"chunk_frames must be >= 1, got {chunk_frames}.")
+        if first_chunk_frames is not None and first_chunk_frames < 1:
+            raise ValueError(f"first_chunk_frames must be >= 1 or None, got {first_chunk_frames}.")
+
+    def _iter_audio_chunks(
+        self,
+        codes_iter: Iterator[torch.Tensor],
+        decoder: StreamingCodecDecoder,
+        sample_rate: int,
+    ) -> Iterator[AudioChunk]:
+        def _iterator() -> Iterator[AudioChunk]:
+            with torch.no_grad():
+                yield from _stream_audio(codes_iter, decoder, sample_rate)
+
+        return _iterator()
+
+    # streaming audio output
+    @torch.no_grad()
+    def stream_generate_custom_voice(
+        self,
+        text: str,
+        speaker: str,
+        language: Optional[str] = None,
+        instruct: Optional[str] = None,
+        non_streaming_mode: bool = True,
+        chunk_frames: int = 25,
+        first_chunk_frames: Optional[int] = None,
+        **kwargs,
+    ) -> Iterator[AudioChunk]:
+        """
+        Stream speech with the CustomVoice model; yields AudioChunk items as audio is decoded.
+
+        Generation parameters are passed via **kwargs and merged with generate_config.json
+        defaults exactly like generate_custom_voice(). Batch size is 1 (list inputs raise ValueError).
+
+        Yields:
+            AudioChunk: float32 mono CPU audio chunks; the final chunk carries is_final=True.
+        """
+        self._validate_stream_model_type("custom_voice", "stream_generate_custom_voice")
+        self._validate_stream_single_inputs(
+            "stream_generate_custom_voice",
+            text=text,
+            speaker=speaker,
+            language=language,
+            instruct=instruct,
+        )
+        self._validate_stream_chunk_frames(chunk_frames, first_chunk_frames)
+
+        languages = [language if language is not None else "Auto"]
+        speakers = [speaker]
+        self._validate_languages(languages)
+        self._validate_speakers(speakers)
+
+        if self.model.tts_model_size in "0b6":  # for 0b6 model, instruct is not supported
+            instruct = None
+
+        input_ids = self._tokenize_texts([self._build_assistant_text(text)])
+        instruct_ids: List[Optional[torch.Tensor]] = [
+            None
+            if instruct is None or instruct == ""
+            else self._tokenize_texts([self._build_instruct_text(instruct)])[0]
+        ]
+
+        gen_kwargs = self._merge_generate_kwargs(**kwargs)
+        decoder = self.model.speech_tokenizer.create_stream_decoder(
+            chunk_frames=chunk_frames,
+            first_chunk_frames=first_chunk_frames,
+        )
+        codes_iter = self.model.generate_stream(
+            input_ids=input_ids,
+            instruct_ids=instruct_ids,
+            languages=languages,
+            speakers=speakers,
+            non_streaming_mode=non_streaming_mode,
+            **gen_kwargs,
+        )
+        sample_rate = int(self.model.speech_tokenizer.get_output_sample_rate())
+        return self._iter_audio_chunks(codes_iter, decoder, sample_rate)
+
+    @torch.no_grad()
+    def stream_generate_voice_design(
+        self,
+        text: str,
+        instruct: str,
+        language: Optional[str] = None,
+        non_streaming_mode: bool = True,
+        chunk_frames: int = 25,
+        first_chunk_frames: Optional[int] = None,
+        **kwargs,
+    ) -> Iterator[AudioChunk]:
+        """
+        Stream speech with the VoiceDesign model; yields AudioChunk items as audio is decoded.
+
+        Generation parameters are passed via **kwargs and merged with generate_config.json
+        defaults exactly like generate_voice_design(). Batch size is 1 (list inputs raise ValueError).
+
+        Yields:
+            AudioChunk: float32 mono CPU audio chunks; the final chunk carries is_final=True.
+        """
+        self._validate_stream_model_type("voice_design", "stream_generate_voice_design")
+        self._validate_stream_single_inputs(
+            "stream_generate_voice_design",
+            text=text,
+            instruct=instruct,
+            language=language,
+        )
+        self._validate_stream_chunk_frames(chunk_frames, first_chunk_frames)
+
+        languages = [language if language is not None else "Auto"]
+        self._validate_languages(languages)
+
+        input_ids = self._tokenize_texts([self._build_assistant_text(text)])
+        instruct_ids: List[Optional[torch.Tensor]] = [
+            None
+            if instruct is None or instruct == ""
+            else self._tokenize_texts([self._build_instruct_text(instruct)])[0]
+        ]
+
+        gen_kwargs = self._merge_generate_kwargs(**kwargs)
+        decoder = self.model.speech_tokenizer.create_stream_decoder(
+            chunk_frames=chunk_frames,
+            first_chunk_frames=first_chunk_frames,
+        )
+        codes_iter = self.model.generate_stream(
+            input_ids=input_ids,
+            instruct_ids=instruct_ids,
+            languages=languages,
+            non_streaming_mode=non_streaming_mode,
+            **gen_kwargs,
+        )
+        sample_rate = int(self.model.speech_tokenizer.get_output_sample_rate())
+        return self._iter_audio_chunks(codes_iter, decoder, sample_rate)
+
+    @torch.no_grad()
+    def stream_generate_voice_clone(
+        self,
+        text: str,
+        language: Optional[str] = None,
+        ref_audio: Optional[AudioLike] = None,
+        ref_text: Optional[str] = None,
+        x_vector_only_mode: bool = False,
+        voice_clone_prompt: Optional[Union[Dict[str, Any], List[VoiceClonePromptItem]]] = None,
+        non_streaming_mode: bool = False,
+        chunk_frames: int = 25,
+        first_chunk_frames: Optional[int] = None,
+        **kwargs,
+    ) -> Iterator[AudioChunk]:
+        """
+        Stream speech with the Base (voice clone) model; yields AudioChunk items as audio is decoded.
+
+        In ICL mode (x_vector_only_mode=False) the reference codes are used only as left context
+        for the incremental decoder and the reference audio itself is never emitted.
+
+        Generation parameters are passed via **kwargs and merged with generate_config.json
+        defaults exactly like generate_voice_clone(). Batch size is 1 (list inputs raise ValueError).
+
+        Yields:
+            AudioChunk: float32 mono CPU audio chunks; the final chunk carries is_final=True.
+        """
+        self._validate_stream_model_type("base", "stream_generate_voice_clone")
+        self._validate_stream_single_inputs(
+            "stream_generate_voice_clone",
+            text=text,
+            language=language,
+            ref_audio=ref_audio,
+        )
+        self._validate_stream_chunk_frames(chunk_frames, first_chunk_frames)
+
+        languages = [language if language is not None else "Auto"]
+        self._validate_languages(languages)
+
+        if voice_clone_prompt is None:
+            if ref_audio is None:
+                raise ValueError("Either `voice_clone_prompt` or `ref_audio` must be provided.")
+            prompt_items = self.create_voice_clone_prompt(
+                ref_audio=ref_audio,
+                ref_text=ref_text,
+                x_vector_only_mode=x_vector_only_mode,
+            )
+            voice_clone_prompt_dict = self._prompt_items_to_voice_clone_prompt(prompt_items)
+            ref_texts_for_ids = [it.ref_text for it in prompt_items]
+        else:
+            if isinstance(voice_clone_prompt, list):
+                if len(voice_clone_prompt) != 1:
+                    raise ValueError(
+                        "stream_generate_voice_clone only supports batch size 1; "
+                        f"got {len(voice_clone_prompt)} prompts."
+                    )
+                voice_clone_prompt_dict = self._prompt_items_to_voice_clone_prompt(voice_clone_prompt)
+                ref_texts_for_ids = [it.ref_text for it in voice_clone_prompt]
+            else:
+                voice_clone_prompt_dict = voice_clone_prompt
+                ref_texts_for_ids = None
+
+        input_ids = self._tokenize_texts([self._build_assistant_text(text)])
+        ref_ids: Optional[List[Optional[torch.Tensor]]] = None
+        if ref_texts_for_ids is not None:
+            ref_text_value = ref_texts_for_ids[0]
+            if ref_text_value is None or ref_text_value == "":
+                ref_ids = [None]
+            else:
+                ref_ids = [self._tokenize_texts([self._build_ref_text(ref_text_value)])[0]]
+
+        ref_code_list = voice_clone_prompt_dict.get("ref_code", None)
+        prefix_codes = None
+        if ref_code_list is not None and ref_code_list[0] is not None:
+            prefix_codes = ref_code_list[0]
+
+        gen_kwargs = self._merge_generate_kwargs(**kwargs)
+        decoder = self.model.speech_tokenizer.create_stream_decoder(
+            chunk_frames=chunk_frames,
+            first_chunk_frames=first_chunk_frames,
+            prefix_codes=prefix_codes,
+        )
+        codes_iter = self.model.generate_stream(
+            input_ids=input_ids,
+            ref_ids=ref_ids,
+            voice_clone_prompt=voice_clone_prompt_dict,
+            languages=languages,
+            non_streaming_mode=non_streaming_mode,
+            **gen_kwargs,
+        )
+        sample_rate = int(self.model.speech_tokenizer.get_output_sample_rate())
+        return self._iter_audio_chunks(codes_iter, decoder, sample_rate)
 
     def get_supported_speakers(self) -> Optional[List[str]]:
         """
