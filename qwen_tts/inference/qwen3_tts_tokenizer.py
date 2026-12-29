@@ -32,6 +32,7 @@ from ..core import (
     Qwen3TTSTokenizerV2Config,
     Qwen3TTSTokenizerV2Model,
 )
+from .streaming import StreamingCodecDecoder
 
 AudioInput = Union[
     str,  # wav path, or base64 string
@@ -363,6 +364,43 @@ class Qwen3TTSTokenizer:
 
         wavs = [w.to(torch.float32).detach().cpu().numpy() for w in wav_tensors]
         return wavs, int(self.model.get_output_sample_rate())
+
+    def create_stream_decoder(
+        self,
+        chunk_frames: int = 25,
+        first_chunk_frames: Optional[int] = None,
+        prefix_codes: Optional[torch.Tensor] = None,
+    ) -> StreamingCodecDecoder:
+        """
+        Create an incremental codec decoder for streaming audio output.
+
+        Args:
+            chunk_frames (int, default=25):
+                Number of new frames per audio chunk (after the first chunk).
+            first_chunk_frames (Optional[int], default=None):
+                Number of frames for the first chunk; None means equal to chunk_frames.
+            prefix_codes (Optional[torch.Tensor], default=None):
+                ICL reference codes of shape (T_ref, Q); only their last 25 frames are
+                used as left context and their audio is never emitted.
+
+        Returns:
+            StreamingCodecDecoder: Stateful decoder fed frame by frame.
+
+        Raises:
+            ValueError: If the tokenizer is not 12Hz, or chunk sizes are < 1.
+        """
+        if self.get_model_type() != "qwen3_tts_tokenizer_12hz":
+            raise ValueError(
+                "Streaming audio output is only supported for 12Hz (tokenizer_v2) models. "
+                "25Hz tokenizer requires full-sequence non-causal decode; use the non-streaming "
+                "generate_* APIs."
+            )
+        return StreamingCodecDecoder(
+            self.model,
+            chunk_frames=chunk_frames,
+            first_chunk_frames=first_chunk_frames,
+            prefix_codes=prefix_codes,
+        )
 
     def get_model_type(self) -> str:
         """

@@ -17,7 +17,7 @@
 import json
 import os
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 import huggingface_hub
 import torch
@@ -1810,6 +1810,53 @@ class Qwen3TTSTalkerForConditionalGeneration(Qwen3TTSTalkerTextPreTrainedModel, 
         return model_kwargs
 
 
+def _sample_next_token(
+    logits: torch.Tensor,
+    hist: Optional[torch.Tensor],
+    n_sampled: int,
+    eos_id: int,
+    suppress_ids: List[int],
+    min_new_tokens: int,
+    do_sample: bool,
+    top_k: int,
+    top_p: float,
+    temperature: float,
+    repetition_penalty: float,
+) -> torch.Tensor:
+    """Sample the next main codebook token for generate_stream.
+
+    Mirrors the logits processing order used by the HF `generate` path:
+    RepetitionPenalty -> SuppressTokens -> min_new_tokens (EOS mask), then
+    Temperature -> TopK -> TopP only when `do_sample=True`.
+    """
+    scores = logits.clone()
+    if repetition_penalty != 1.0 and hist is not None:
+        score = torch.gather(scores, 1, hist)
+        score = torch.where(score < 0, score * repetition_penalty, score / repetition_penalty)
+        scores = scores.scatter(1, hist, score)
+    if suppress_ids:
+        scores[:, suppress_ids] = float("-inf")
+    if n_sampled < min_new_tokens:
+        scores[:, eos_id] = float("-inf")
+    if do_sample:
+        if temperature is not None and temperature != 1.0:
+            scores = scores / temperature
+        if top_k is not None and top_k != 0:
+            top_k = min(top_k, scores.size(-1))
+            threshold = torch.topk(scores, top_k)[0][..., -1, None]
+            scores = scores.masked_fill(scores < threshold, float("-inf"))
+        if top_p is not None and top_p < 1.0:
+            sorted_logits, sorted_indices = torch.sort(scores, descending=False)
+            cumulative_probs = sorted_logits.softmax(dim=-1).cumsum(dim=-1)
+            sorted_indices_to_remove = cumulative_probs <= (1 - top_p)
+            sorted_indices_to_remove[..., -1:] = 0
+            indices_to_remove = sorted_indices_to_remove.scatter(1, sorted_indices, sorted_indices_to_remove)
+            scores = scores.masked_fill(indices_to_remove, float("-inf"))
+        probs = torch.nn.functional.softmax(scores, dim=-1)
+        return torch.multinomial(probs, num_samples=1).squeeze(1)
+    return torch.argmax(scores, dim=-1)
+
+
 class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, GenerationMixin):
     config_class = Qwen3TTSConfig
 
@@ -2018,53 +2065,17 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, GenerationMixin)
                 text_embed = torch.cat([text_embed] + [tts_pad_embed] * (codec_lens - text_lens), dim=1)
                 return text_embed + codec_embed, tts_pad_embed
 
-    @torch.no_grad()
-    def generate(
+    def _build_generation_inputs(
         self,
         input_ids: Optional[list[torch.Tensor]] = None,
         instruct_ids: Optional[list[torch.Tensor]] = None,
         ref_ids: Optional[list[torch.Tensor]] = None,
-        voice_clone_prompt: list[dict] = None,
-        languages: list[str] = None,
-        speakers: list[str] = None,
-        non_streaming_mode = False,
-        max_new_tokens: int = 4096,
-        do_sample: bool = True,
-        top_k: int = 50,
-        top_p: float = 1.0,
-        temperature: float = 0.9,
-        subtalker_dosample: bool = True,
-        subtalker_top_k: int = 50,
-        subtalker_top_p: float = 1.0,
-        subtalker_temperature: float = 0.9,
-        eos_token_id: Optional[int] = None,
-        repetition_penalty: float = 1.05,
-        **kwargs,
+        voice_clone_prompt: Optional[list[dict]] = None,
+        languages: Optional[list[str]] = None,
+        speakers: Optional[list[str]] = None,
+        non_streaming_mode: bool = False,
     ):
-        talker_kwargs = {
-            "max_new_tokens": max_new_tokens,
-            "min_new_tokens": 2,
-            "do_sample": do_sample,
-            "top_k": top_k,
-            "top_p": top_p,
-            "temperature": temperature,
-            "subtalker_dosample": subtalker_dosample, 
-            "subtalker_top_k": subtalker_top_k,
-            "subtalker_top_p": subtalker_top_p,
-            "subtalker_temperature": subtalker_temperature,
-            "eos_token_id": eos_token_id
-            if eos_token_id is not None
-            else self.config.talker_config.codec_eos_token_id,
-            "repetition_penalty": repetition_penalty,
-            "suppress_tokens": [
-                i
-                for i in range(self.config.talker_config.vocab_size - 1024, self.config.talker_config.vocab_size)
-                if i not in (self.config.talker_config.codec_eos_token_id,)
-            ],
-            "output_hidden_states": getattr(kwargs, "output_hidden_states", True),
-            "return_dict_in_generate": getattr(kwargs, "return_dict_in_generate", True)
-        }
-        
+        """Build talker prompt inputs; shared by generate() and generate_stream()."""
         talker_input_embeds = [[] for _ in range(len(input_ids))]
 
         voice_clone_spk_embeds = None
@@ -2267,6 +2278,64 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, GenerationMixin)
         padding_mask = arange_tensor >= lengths_tensor
         padded_hiddens[padding_mask] = pad_embedding_vector
         trailing_text_hiddens = padded_hiddens
+        return talker_input_embeds, talker_attention_mask, trailing_text_hiddens, tts_pad_embed
+
+    @torch.no_grad()
+    def generate(
+        self,
+        input_ids: Optional[list[torch.Tensor]] = None,
+        instruct_ids: Optional[list[torch.Tensor]] = None,
+        ref_ids: Optional[list[torch.Tensor]] = None,
+        voice_clone_prompt: list[dict] = None,
+        languages: list[str] = None,
+        speakers: list[str] = None,
+        non_streaming_mode = False,
+        max_new_tokens: int = 4096,
+        do_sample: bool = True,
+        top_k: int = 50,
+        top_p: float = 1.0,
+        temperature: float = 0.9,
+        subtalker_dosample: bool = True,
+        subtalker_top_k: int = 50,
+        subtalker_top_p: float = 1.0,
+        subtalker_temperature: float = 0.9,
+        eos_token_id: Optional[int] = None,
+        repetition_penalty: float = 1.05,
+        **kwargs,
+    ):
+        talker_kwargs = {
+            "max_new_tokens": max_new_tokens,
+            "min_new_tokens": 2,
+            "do_sample": do_sample,
+            "top_k": top_k,
+            "top_p": top_p,
+            "temperature": temperature,
+            "subtalker_dosample": subtalker_dosample, 
+            "subtalker_top_k": subtalker_top_k,
+            "subtalker_top_p": subtalker_top_p,
+            "subtalker_temperature": subtalker_temperature,
+            "eos_token_id": eos_token_id
+            if eos_token_id is not None
+            else self.config.talker_config.codec_eos_token_id,
+            "repetition_penalty": repetition_penalty,
+            "suppress_tokens": [
+                i
+                for i in range(self.config.talker_config.vocab_size - 1024, self.config.talker_config.vocab_size)
+                if i not in (self.config.talker_config.codec_eos_token_id,)
+            ],
+            "output_hidden_states": getattr(kwargs, "output_hidden_states", True),
+            "return_dict_in_generate": getattr(kwargs, "return_dict_in_generate", True)
+        }
+        
+        talker_input_embeds, talker_attention_mask, trailing_text_hiddens, tts_pad_embed = self._build_generation_inputs(
+            input_ids=input_ids,
+            instruct_ids=instruct_ids,
+            ref_ids=ref_ids,
+            voice_clone_prompt=voice_clone_prompt,
+            languages=languages,
+            speakers=speakers,
+            non_streaming_mode=non_streaming_mode,
+        )
 
         # forward
         talker_result = self.talker.generate(
@@ -2288,8 +2357,172 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, GenerationMixin)
         
         talker_codes_list = [talker_codes[i, :length, ] for i, length in enumerate(effective_lengths)]
         talker_hidden_states_list = [talker_hidden_states[i, :length, :] for i, length in enumerate(effective_lengths)]
-        
+
         return talker_codes_list, talker_hidden_states_list
+
+    @torch.no_grad()
+    def generate_stream(
+        self,
+        input_ids: List[torch.Tensor],
+        instruct_ids: Optional[List[Optional[torch.Tensor]]] = None,
+        ref_ids: Optional[List[Optional[torch.Tensor]]] = None,
+        voice_clone_prompt: Optional[Dict[str, Any]] = None,
+        languages: List[str] = None,
+        speakers: Optional[List[str]] = None,
+        non_streaming_mode: bool = False,
+        max_new_tokens: int = 4096,
+        min_new_tokens: int = 2,
+        do_sample: bool = True,
+        top_k: int = 50,
+        top_p: float = 1.0,
+        temperature: float = 0.9,
+        subtalker_dosample: bool = True,
+        subtalker_top_k: int = 50,
+        subtalker_top_p: float = 1.0,
+        subtalker_temperature: float = 0.9,
+        eos_token_id: Optional[int] = None,
+        repetition_penalty: float = 1.05,
+    ) -> Iterator[torch.Tensor]:
+        if len(input_ids) != 1:
+            raise ValueError(f"generate_stream only supports batch size 1, got {len(input_ids)}.")
+        return self._generate_stream_impl(
+            input_ids=input_ids,
+            instruct_ids=instruct_ids,
+            ref_ids=ref_ids,
+            voice_clone_prompt=voice_clone_prompt,
+            languages=languages,
+            speakers=speakers,
+            non_streaming_mode=non_streaming_mode,
+            max_new_tokens=max_new_tokens,
+            min_new_tokens=min_new_tokens,
+            do_sample=do_sample,
+            top_k=top_k,
+            top_p=top_p,
+            temperature=temperature,
+            subtalker_dosample=subtalker_dosample,
+            subtalker_top_k=subtalker_top_k,
+            subtalker_top_p=subtalker_top_p,
+            subtalker_temperature=subtalker_temperature,
+            eos_token_id=eos_token_id,
+            repetition_penalty=repetition_penalty,
+        )
+
+    def _generate_stream_impl(
+        self,
+        input_ids: List[torch.Tensor],
+        instruct_ids: Optional[List[Optional[torch.Tensor]]],
+        ref_ids: Optional[List[Optional[torch.Tensor]]],
+        voice_clone_prompt: Optional[Dict[str, Any]],
+        languages: List[str],
+        speakers: Optional[List[str]],
+        non_streaming_mode: bool,
+        max_new_tokens: int,
+        min_new_tokens: int,
+        do_sample: bool,
+        top_k: int,
+        top_p: float,
+        temperature: float,
+        subtalker_dosample: bool,
+        subtalker_top_k: int,
+        subtalker_top_p: float,
+        subtalker_temperature: float,
+        eos_token_id: Optional[int],
+        repetition_penalty: float,
+    ) -> Iterator[torch.Tensor]:
+        with torch.no_grad():
+            talker_input_embeds, talker_attention_mask, trailing_text_hiddens, tts_pad_embed = (
+                self._build_generation_inputs(
+                    input_ids=input_ids,
+                    instruct_ids=instruct_ids,
+                    ref_ids=ref_ids,
+                    voice_clone_prompt=voice_clone_prompt,
+                    languages=languages,
+                    speakers=speakers,
+                    non_streaming_mode=non_streaming_mode,
+                )
+            )
+
+            eos_id = (
+                eos_token_id
+                if eos_token_id is not None
+                else self.config.talker_config.codec_eos_token_id
+            )
+            suppress_ids = [
+                i
+                for i in range(
+                    self.config.talker_config.vocab_size - 1024,
+                    self.config.talker_config.vocab_size,
+                )
+                if i != self.config.talker_config.codec_eos_token_id
+            ]
+
+            cache_position = torch.arange(
+                0,
+                talker_input_embeds.shape[1],
+                dtype=torch.int64,
+                device=talker_input_embeds.device,
+            )
+            model_kwargs = {
+                "attention_mask": talker_attention_mask,
+                "trailing_text_hidden": trailing_text_hiddens,
+                "tts_pad_embed": tts_pad_embed,
+                "use_cache": True,
+                "cache_position": cache_position,
+            }
+
+            out = self.talker(
+                inputs_embeds=talker_input_embeds,
+                attention_mask=model_kwargs["attention_mask"],
+                trailing_text_hidden=model_kwargs["trailing_text_hidden"],
+                tts_pad_embed=model_kwargs["tts_pad_embed"],
+                cache_position=model_kwargs["cache_position"],
+                use_cache=True,
+            )
+            model_kwargs = self.talker._update_model_kwargs_for_generation(out, model_kwargs)
+            logits = out.logits[:, -1, :].to(torch.float32)
+
+            hist: Optional[torch.Tensor] = None
+            n_sampled = 0
+            while True:
+                next_tok = _sample_next_token(
+                    logits=logits,
+                    hist=hist,
+                    n_sampled=n_sampled,
+                    eos_id=eos_id,
+                    suppress_ids=suppress_ids,
+                    min_new_tokens=min_new_tokens,
+                    do_sample=do_sample,
+                    top_k=top_k,
+                    top_p=top_p,
+                    temperature=temperature,
+                    repetition_penalty=repetition_penalty,
+                )
+                n_sampled += 1
+                if next_tok.item() == eos_id:
+                    return
+                if n_sampled >= max_new_tokens:
+                    return
+                next_tok = next_tok.unsqueeze(-1)
+                hist = next_tok if hist is None else torch.cat([hist, next_tok], dim=-1)
+
+                out = self.talker(
+                    input_ids=next_tok,
+                    past_key_values=model_kwargs["past_key_values"],
+                    attention_mask=model_kwargs["attention_mask"],
+                    cache_position=model_kwargs["cache_position"],
+                    past_hidden=model_kwargs["past_hidden"],
+                    generation_step=model_kwargs["generation_step"],
+                    trailing_text_hidden=model_kwargs["trailing_text_hidden"],
+                    tts_pad_embed=model_kwargs["tts_pad_embed"],
+                    subtalker_dosample=subtalker_dosample,
+                    subtalker_top_k=subtalker_top_k,
+                    subtalker_top_p=subtalker_top_p,
+                    subtalker_temperature=subtalker_temperature,
+                    use_cache=True,
+                )
+                model_kwargs = self.talker._update_model_kwargs_for_generation(out, model_kwargs)
+                yield out.hidden_states[-1][0]
+                logits = out.logits[:, -1, :].to(torch.float32)
 
 __all__ = [
     "Qwen3TTSForConditionalGeneration",
