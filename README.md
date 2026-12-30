@@ -184,6 +184,29 @@ sf.write("output_custom_voice_1.wav", wavs[0], sr)
 sf.write("output_custom_voice_2.wav", wavs[1], sr)
 ```
 
+For long text read in chunks (an audiobook, say), each chunk generated on its own can drift in voice. `generate_custom_voice_continued` passes the previous chunk's text and codes as an in-context prompt, with the same speaker, so the next chunk continues in the same voice:
+
+```python
+import numpy as np
+
+chunks = ["First part of the story.", "Second part of the story.", "Third part of the story."]
+ref_text, ref_code, audio = None, None, []
+
+for chunk in chunks:
+    wavs, sr, codes = model.generate_custom_voice_continued(
+        text=chunk,
+        language="English",
+        speaker="Vivian",
+        instruct="Read as a calm audiobook narrator.",
+        ref_text=ref_text,
+        ref_code=ref_code,
+    )
+    audio.append(wavs[0])
+    ref_text, ref_code = chunk, codes[0]
+
+sf.write("output_custom_voice_continued.wav", np.concatenate(audio), sr)
+```
+
 For `Qwen3-TTS-12Hz-1.7B/0.6B-CustomVoice` models, the supported speaker list and speaker descriptions are provided below. We recommend using each speaker’s native language for the best quality. Of course, each speaker can speak any language supported by the model.
 
 | Speaker | Voice Description  |  Native language |

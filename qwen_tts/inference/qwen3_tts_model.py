@@ -838,6 +838,150 @@ class Qwen3TTSModel:
         wavs, fs = self.model.speech_tokenizer.decode([{"audio_codes": c} for c in talker_codes_list])
         return wavs, fs
 
+    @torch.no_grad()
+    def generate_custom_voice_continued(
+        self,
+        text: Union[str, List[str]],
+        speaker: Union[str, List[str]],
+        language: Union[str, List[str]] = None,
+        instruct: Optional[Union[str, List[str]]] = None,
+        ref_text: Optional[Union[str, List[Optional[str]]]] = None,
+        ref_code: Optional[Union[torch.Tensor, List[Optional[torch.Tensor]]]] = None,
+        non_streaming_mode: Optional[bool] = None,
+        **kwargs,
+    ) -> Tuple[List[np.ndarray], int, List[torch.Tensor]]:
+        """
+        CustomVoice generation that continues the previous chunk.
+
+        Long text read in separate chunks drifts in voice from chunk to chunk.
+        Pass the previous chunk's text and codes as `ref_text` / `ref_code`:
+        they become an in-context (ICL) prompt, with the speaker's own
+        embedding, so the model carries on in the same voice.
+
+        Args:
+            text, speaker, language, instruct:
+                As in `generate_custom_voice`.
+            ref_text:
+                Text of the previous chunk(s). None for a first chunk.
+            ref_code:
+                Codes of the previous chunk(s), as returned by this method.
+            non_streaming_mode:
+                Defaults to True without a reference and False with one.
+            **kwargs:
+                Generation arguments, as in `generate_custom_voice`.
+
+        Returns:
+            Tuple[List[np.ndarray], int, List[torch.Tensor]]:
+                (wavs, sample_rate, codes). Pass codes[i] as the next
+                call's `ref_code`.
+        """
+        if self.model.tts_model_type != "custom_voice":
+            raise ValueError(
+                f"model with \ntokenizer_type: {self.model.tokenizer_type}\n"
+                f"tts_model_size: {self.model.tts_model_size}\n"
+                f"tts_model_type: {self.model.tts_model_type}\n"
+                "does not support generate_custom_voice_continued, Please check Model Card or Readme for more details."
+            )
+
+        texts = self._ensure_list(text)
+        n = len(texts)
+        languages = self._ensure_list(language) if isinstance(language, list) else ([language] * n if language is not None else ["Auto"] * n)
+        speakers = self._ensure_list(speaker)
+        if self.model.tts_model_size in "0b6":  # 0b6 ignores instruct
+            instruct = None
+        instructs = self._ensure_list(instruct) if isinstance(instruct, list) else ([instruct] * n if instruct is not None else [""] * n)
+        ref_texts = ref_text if isinstance(ref_text, list) else [ref_text] * n
+        ref_codes = ref_code if isinstance(ref_code, list) else [ref_code] * n
+
+        if len(languages) == 1 and n > 1:
+            languages = languages * n
+        if len(speakers) == 1 and n > 1:
+            speakers = speakers * n
+        if len(instructs) == 1 and n > 1:
+            instructs = instructs * n
+
+        if not (n == len(languages) == len(speakers) == len(instructs) == len(ref_texts) == len(ref_codes)):
+            raise ValueError(
+                f"Batch size mismatch: text={n}, language={len(languages)}, speaker={len(speakers)}, "
+                f"instruct={len(instructs)}, ref_text={len(ref_texts)}, ref_code={len(ref_codes)}"
+            )
+
+        self._validate_languages(languages)
+        self._validate_speakers(speakers)
+
+        input_ids = self._tokenize_texts([self._build_assistant_text(t) for t in texts])
+
+        instruct_ids: List[Optional[torch.Tensor]] = []
+        for ins in instructs:
+            if ins is None or ins == "":
+                instruct_ids.append(None)
+            else:
+                instruct_ids.append(self._tokenize_texts([self._build_instruct_text(ins)])[0])
+
+        continued = [
+            code is not None and bool(rt and rt.strip())
+            for rt, code in zip(ref_texts, ref_codes)
+        ]
+
+        if non_streaming_mode is None:
+            non_streaming_mode = not any(continued)
+
+        gen_kwargs = self._merge_generate_kwargs(**kwargs)
+
+        prompt = None
+        ref_ids = None
+        codes_in: List[Optional[torch.Tensor]] = [None] * n
+
+        if any(continued):
+            embed = self.model.talker.get_input_embeddings()
+            spk_embeds = []
+            ref_ids = []
+            for i, spk in enumerate(speakers):
+                spk_id = self.model.config.talker_config.spk_id[spk.lower()]
+                # the speaker's own embedding, as generate_custom_voice uses
+                spk_embeds.append(embed(torch.tensor(spk_id, device=self.model.talker.device, dtype=torch.long)))
+                if continued[i]:
+                    codes_in[i] = torch.as_tensor(ref_codes[i], dtype=torch.long)
+                    ref_ids.append(self._tokenize_texts([self._build_ref_text(ref_texts[i])])[0])
+                else:
+                    ref_ids.append(None)
+
+            prompt = {
+                "ref_code": codes_in,
+                "ref_spk_embedding": spk_embeds,
+                "x_vector_only_mode": [not c for c in continued],
+                "icl_mode": continued,
+            }
+
+        talker_codes_list, _ = self.model.generate(
+            input_ids=input_ids,
+            instruct_ids=instruct_ids,
+            ref_ids=ref_ids,
+            voice_clone_prompt=prompt,
+            languages=languages,
+            speakers=speakers,
+            non_streaming_mode=non_streaming_mode,
+            **gen_kwargs,
+        )
+
+        # decode with the reference in front, then cut it back off
+        codes_for_decode = [
+            torch.cat([codes_in[i].to(c.device), c], dim=0) if codes_in[i] is not None else c
+            for i, c in enumerate(talker_codes_list)
+        ]
+
+        wavs_all, fs = self.model.speech_tokenizer.decode([{"audio_codes": c} for c in codes_for_decode])
+
+        wavs_out: List[np.ndarray] = []
+        for i, wav in enumerate(wavs_all):
+            if codes_in[i] is not None:
+                cut = int(codes_in[i].shape[0] / max(codes_for_decode[i].shape[0], 1) * wav.shape[0])
+                wavs_out.append(wav[cut:])
+            else:
+                wavs_out.append(wav)
+
+        return wavs_out, fs, [c.cpu() for c in talker_codes_list]
+
 
     def get_supported_speakers(self) -> Optional[List[str]]:
         """
